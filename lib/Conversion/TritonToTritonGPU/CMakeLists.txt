@@ -26,3 +26,7 @@ add_triton_library(TritonToTritonGPU
     TritonGPUIR
     ${_TLE_IR_LIBS}
 )
+
+if(FLAGTREE_COMMON_IR_ENABLED)
+    target_link_libraries(TritonToTritonGPU PUBLIC WarpIRToTritonGPUOrLLVM)
+endif()
