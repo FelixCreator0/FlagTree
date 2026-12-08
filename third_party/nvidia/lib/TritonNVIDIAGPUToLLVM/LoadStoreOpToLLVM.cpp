@@ -577,13 +577,18 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(valueTy));
 
-    // TTIR can mark global stores with a discardable volatile attribute.
+#ifdef __FLAGTREE_COMMON_IR__
+    // WarpIR lowering carries volatile through TTIR as a discardable attribute.
     auto volatileAttr = op->getAttrOfType<BoolAttr>("tt.is_volatile");
     bool isVolatile = volatileAttr && volatileAttr.getValue();
     if (isVolatile &&
         (op.getCache() != triton::CacheModifier::NONE ||
          op.getEvict() != triton::EvictionPolicy::NORMAL))
-      return op.emitOpError("volatile stores cannot use cache or eviction modifiers");
+      return op.emitOpError(
+          "volatile stores cannot use cache or eviction modifiers");
+#else
+    constexpr bool isVolatile = false;
+#endif
     unsigned vec = isVolatile ? 1 : getVectorSize(ptr);
     unsigned elemsPerThread = getTotalElemsPerThread(ptr.getType());
 
