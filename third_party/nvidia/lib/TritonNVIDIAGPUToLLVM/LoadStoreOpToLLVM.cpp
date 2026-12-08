@@ -577,7 +577,14 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(valueTy));
 
-    unsigned vec = getVectorSize(ptr);
+    // TTIR can mark global stores with a discardable volatile attribute.
+    auto volatileAttr = op->getAttrOfType<BoolAttr>("tt.is_volatile");
+    bool isVolatile = volatileAttr && volatileAttr.getValue();
+    if (isVolatile &&
+        (op.getCache() != triton::CacheModifier::NONE ||
+         op.getEvict() != triton::EvictionPolicy::NORMAL))
+      return op.emitOpError("volatile stores cannot use cache or eviction modifiers");
+    unsigned vec = isVolatile ? 1 : getVectorSize(ptr);
     unsigned elemsPerThread = getTotalElemsPerThread(ptr.getType());
 
 #ifdef __TLE__
@@ -588,6 +595,8 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     const bool isClusterSharedPtr =
         inferPtrAddrSpace(ptrElems).value_or(1) ==
         static_cast<unsigned>(NVVM::NVVMMemorySpace::SharedCluster);
+    if (isVolatile && isSharedPtr)
+      return op.emitOpError("expected global memory for a volatile store");
     vec = getTleSharedPointerVectorSize(ptr, vec);
 #else
     auto ptrElems = unpackLLElements(loc, llPtr, rewriter);
@@ -699,7 +708,7 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
         ptxStoreInstr->o("shared::cluster", isClusterSharedPtr)
             .o("shared", !isClusterSharedPtr);
       } else {
-        ptxStoreInstr->global()
+        ptxStoreInstr->o("volatile", isVolatile).global()
             .o("wb", op.getCache() == triton::CacheModifier::WB)
             .o("cg", op.getCache() == triton::CacheModifier::CG)
             .o("cs", op.getCache() == triton::CacheModifier::CS)
@@ -730,7 +739,8 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
 
       auto &ptxStoreInstr =
           ptxBuilder.create("st")
-              ->global()
+              ->o("volatile", isVolatile)
+              .global()
               .o("wb", op.getCache() == triton::CacheModifier::WB)
               .o("cg", op.getCache() == triton::CacheModifier::CG)
               .o("cs", op.getCache() == triton::CacheModifier::CS)

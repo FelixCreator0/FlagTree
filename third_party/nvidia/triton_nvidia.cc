@@ -113,7 +113,7 @@ void init_triton_nvidia_passes_warpir(py::module &&m) {
           options.numWarps = numWarps;
           options.threadsPerWarp = threadsPerWarp;
           options.numCTAs = numCTAs;
-          options.loadOnly = true;
+          options.progressive = true;
           pm.addPass(mlir::triton::warp::createCommonIRToWarpIR(options));
         });
 }

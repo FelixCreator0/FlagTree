@@ -43,31 +43,67 @@ def _ttgir_without_locations(ir):
     return re.sub(r" loc\([^\n]*\)", "", ir).strip()
 
 
-def _check_both_paths(monkeypatch, tmp_path, kernel, src, expected, *args, **options):
+def _check_both_paths(monkeypatch, tmp_path, kernel, src, expected, *args,
+                      warp_op="load", initial=float("nan"), volatile_store=False, **options):
     monkeypatch.setattr(knobs.compilation, "always_compile", True)
-    out = torch.empty_like(expected).fill_(float("nan"))
+
+    def configure_stages(backend, stages, compiler_options, language, capability, *, bypass=False):
+        if bypass:
+            del stages["warpir"]
+        if volatile_store:
+            make_ttir = stages["ttir"]
+
+            def mark_volatile(module, metadata):
+                module = make_ttir(module, metadata)
+                # The Python store API does not expose volatile.
+                ttir, count = re.subn(
+                    r"(?m)^( *tt\.store [^:\n]+)( : )",
+                    r'\1 {tt.is_volatile = true, tt.flagtree_hints = "warp-store-test"}\2',
+                    str(module),
+                )
+                assert count == 1
+                source = tmp_path / "volatile.ttir"
+                source.write_text(ttir, encoding="utf-8")
+                marked = ir.parse_mlir_module(str(source), module.context)
+                marked.context = module.context
+                return marked
+
+            stages["ttir"] = mark_volatile
+
+    monkeypatch.setattr(knobs.runtime, "add_stages_inspection_hook", configure_stages)
+    out = torch.full_like(expected, initial)
     compiled = kernel[(1,)](src, out, *args, **options)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
     warp_ir = compiled.asm["warpir"]
-    assert '"warp.load"' in warp_ir
+    assert f"warp.{warp_op}" in warp_ir
     assert "#warp.distributed" in warp_ir
-    path = tmp_path / "load.warpir"
+    if volatile_store:
+        assert "isVolatile = true" in warp_ir
+        assert "warp-store-test" in warp_ir
+        assert "st.volatile.global" in compiled.asm["ptx"]
+    path = tmp_path / f"{warp_op}.warpir"
     path.write_text(warp_ir, encoding="utf-8")
     context = ir.context()
     ir.load_dialects(context)
     make_backend(triton.runtime.driver.active.get_current_target()).load_dialects(context)
-    assert '"warp.load"' in str(ir.parse_mlir_module(str(path), context))
+    parsed = ir.parse_mlir_module(str(path), context)
+    assert parsed.verify()
+    assert f"warp.{warp_op}" in str(parsed)
 
-    def bypass_warpir(backend, stages, compiler_options, language, capability):
-        del stages["warpir"]
+    def bypass_warpir(*args):
+        configure_stages(*args, bypass=True)
 
     monkeypatch.setattr(knobs.runtime, "add_stages_inspection_hook", bypass_warpir)
-    baseline_out = torch.empty_like(expected).fill_(float("nan"))
+    baseline_out = torch.full_like(expected, initial)
     baseline = kernel[(1,)](src, baseline_out, *args, **options)
     torch.testing.assert_close(baseline_out, expected, rtol=0, atol=0)
     assert "warp.load" not in compiled.asm["ttgir"]
-    assert "tt.load" in compiled.asm["ttgir"]
-    assert _ttgir_without_locations(compiled.asm["ttgir"]) == _ttgir_without_locations(baseline.asm["ttgir"])
+    assert "warp.store" not in compiled.asm["ttgir"]
+    assert f"tt.{warp_op}" in compiled.asm["ttgir"]
+    if warp_op == "store":
+        assert compiled.asm["ttgir"] == baseline.asm["ttgir"]
+    else:
+        assert _ttgir_without_locations(compiled.asm["ttgir"]) == _ttgir_without_locations(baseline.asm["ttgir"])
 
 
 @pytest.mark.parametrize("block,size,num_warps,num_ctas,load_variant", [
@@ -91,3 +127,52 @@ def test_warpir_load_strided(monkeypatch, tmp_path):
     expected = torch.full((4, 64), -7.0, device="cuda")
     expected[:, :47] = src[:, :47]
     _check_both_paths(monkeypatch, tmp_path, _copy_strided, src, expected, 47, num_warps=4)
+
+
+
+@triton.jit
+def _store(src, dst, size, BLOCK: tl.constexpr, MODE: tl.constexpr):
+    offset = tl.arange(0, BLOCK)
+    value = tl.load(src + offset)
+    if MODE == "unmasked":
+        tl.store(dst + offset, value)
+    elif MODE == "cache":
+        tl.store(dst + offset, value, mask=offset < size, cache_modifier=".cg")
+    elif MODE == "eviction":
+        tl.store(dst + offset, value, mask=offset < size, eviction_policy="evict_last")
+    else:
+        tl.store(dst + offset, value, mask=offset < size)
+
+
+@triton.jit
+def _store_strided(src, dst, cols):
+    row = tl.arange(0, 4)[:, None]
+    col = tl.arange(0, 64)[None, :]
+    value = tl.load(src + row * 64 + col)
+    tl.store(dst + row * 71 + col, value, mask=col < cols)
+
+
+@pytest.mark.parametrize("block,size,num_warps,num_ctas,mode", [
+    (32, 32, 1, 1, "unmasked"),
+    (32, 19, 1, 1, "masked"),
+    (32, 19, 1, 1, "volatile"),
+    (128, 101, 4, 1, "cache"),
+    (128, 101, 4, 2, "eviction"),
+])
+def test_warpir_store(monkeypatch, tmp_path, block, size, num_warps, num_ctas, mode):
+    if num_ctas > 1 and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("multiple CTAs require Hopper or newer")
+    src = torch.arange(block, device="cuda", dtype=torch.float32) + 100
+    expected = torch.full_like(src, -7.0)
+    expected[:size] = src[:size]
+    _check_both_paths(monkeypatch, tmp_path, _store, src, expected, size, warp_op="store",
+                      initial=-7.0, volatile_store=mode == "volatile",
+                      BLOCK=block, MODE=mode, num_warps=num_warps, num_ctas=num_ctas)
+
+
+def test_warpir_store_strided(monkeypatch, tmp_path):
+    src = torch.arange(4 * 64, device="cuda", dtype=torch.float32).reshape(4, 64)
+    expected = torch.full((4, 71), -7.0, device="cuda")
+    expected[:, :47] = src[:, :47]
+    _check_both_paths(monkeypatch, tmp_path, _store_strided, src, expected, 47,
+                      warp_op="store", initial=-7.0, num_warps=4)
