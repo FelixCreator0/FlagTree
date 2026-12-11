@@ -14,6 +14,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "Utility.h"
 #ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
 #include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
 #endif
 #ifdef __TLE__
@@ -185,6 +186,18 @@ Value createCachePolicy(triton::EvictionPolicy opEvict,
   return policyRet;
 }
 
+// NVIDIA's lane and register calculations use TritonGPU's layout interfaces.
+static Type getLoadStoreLayoutType(Type type) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+    if (auto layout =
+            dyn_cast_or_null<warp::DistributionAttr>(tensor.getEncoding()))
+      return tensor.cloneWithEncoding(warp::asBlockedEncoding(layout));
+  }
+#endif
+  return type;
+}
+
 // Contains some helper functions for both Load and Store conversions.
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const NVIDIA::TargetInfo &targetInfo,
@@ -298,22 +311,26 @@ struct LoadOpLowering : public LoadStoreConversionBase {
     // Determine the vectorization size
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(op.getType()));
-    unsigned vec = getVectorSize(ptr);
+    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    // AxisInfo's vectorization queries require GPU encodings on the SSA
+    // values. Use scalar accesses when lowering a WarpIR encoding directly.
+    bool canVectorize = layoutType == ptr.getType();
+    unsigned vec = canVectorize ? getVectorSize(ptr) : 1;
 #ifdef __TLE__
-    if (!llMask)
+    if (canVectorize && !llMask)
       vec = getTleSharedPointerVectorSize(ptr, vec);
 #endif
-    unsigned numElems = getTotalElemsPerThread(ptr.getType());
+    unsigned numElems = getTotalElemsPerThread(layoutType);
     unsigned vecOrig = vec;
+    unsigned maskAlign = llMask && canVectorize ? getMaskAlignment(mask) : 1;
     if (llMask) {
-      LLVM_DEBUG(DBGS() << "vec = " << vec
-                        << " mask_alignment = " << getMaskAlignment(mask));
-      vec = std::min<size_t>(vec, getMaskAlignment(mask));
+      LLVM_DEBUG(DBGS() << "vec = " << vec << " mask_alignment = " << maskAlign);
+      vec = std::min(vec, maskAlign);
       LLVM_DEBUG(llvm::dbgs() << " vec = " << vec << '\n');
     }
 
     if (vec == 1 && numElems > 1) {
-      int maskValue = !llMask ? -1 : getMaskAlignment(mask);
+      int maskValue = llMask ? static_cast<int>(maskAlign) : -1;
       op->emitRemark() << "Warning: vectorization fails vec = " << vec
                        << " origin vec = " << vecOrig
                        << " numElems = " << numElems << " mask is " << maskValue
@@ -362,7 +379,7 @@ struct LoadOpLowering : public LoadStoreConversionBase {
     const int numVecs = numElems / vec;
 
     // Load redundantly in all dims except reg
-    auto freeVarMasks = getFreeVariableMasks(ptr.getType());
+    auto freeVarMasks = getFreeVariableMasks(layoutType);
     uint32_t regMask = freeVarMasks[str_attr("reg")];
 
     LDBG("LoadOp numElems = " << numElems << " vec = " << vec
@@ -594,8 +611,10 @@ struct StoreOpLowering : public LoadStoreConversionBase {
 #else
     constexpr bool isVolatile = false;
 #endif
-    unsigned vec = isVolatile ? 1 : getVectorSize(ptr);
-    unsigned elemsPerThread = getTotalElemsPerThread(ptr.getType());
+    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    bool canVectorize = layoutType == ptr.getType();
+    unsigned vec = canVectorize && !isVolatile ? getVectorSize(ptr) : 1;
+    unsigned elemsPerThread = getTotalElemsPerThread(layoutType);
 
 #ifdef __TLE__
     auto ptrElems = unpackLLElements(loc, llPtr, rewriter);
@@ -607,7 +626,8 @@ struct StoreOpLowering : public LoadStoreConversionBase {
         static_cast<unsigned>(NVVM::NVVMMemorySpace::SharedCluster);
     if (isVolatile && isSharedPtr)
       return op.emitOpError("expected global memory for a volatile store");
-    vec = getTleSharedPointerVectorSize(ptr, vec);
+    if (canVectorize)
+      vec = getTleSharedPointerVectorSize(ptr, vec);
 #else
     auto ptrElems = unpackLLElements(loc, llPtr, rewriter);
     auto valueElems = unpackLLElements(loc, llValue, rewriter);
@@ -616,18 +636,18 @@ struct StoreOpLowering : public LoadStoreConversionBase {
 
     // Determine the vectorization size
     unsigned vecOrig = vec;
+    unsigned maskAlign =
+        llMask && canVectorize ? getMaskAlignment(op.getMask()) : 1;
     SmallVector<Value> maskElems;
     if (llMask) {
-      Value mask = op.getMask();
       maskElems = unpackLLElements(loc, llMask, rewriter);
       assert(valueElems.size() == maskElems.size());
 
-      unsigned maskAlign = getMaskAlignment(mask);
       vec = std::min(vec, maskAlign);
     }
 
     if (vec == 1 && elemsPerThread > 1) {
-      int mask = !llMask ? -1 : getMaskAlignment(op.getMask());
+      int mask = llMask ? static_cast<int>(maskAlign) : -1;
       op->emitRemark() << "Warning: vectorization fails vec = " << vec
                        << " origin vec = " << vecOrig
                        << " elemsPerThread = " << elemsPerThread << " mask is "
@@ -638,7 +658,7 @@ struct StoreOpLowering : public LoadStoreConversionBase {
         std::max<int>(1, valueElemTy.getIntOrFloatBitWidth() / 8);
     const size_t valueElemNBits = dtsize * 8;
 
-    auto freeVarMasks = getFreeVariableMasks(ptr.getType());
+    auto freeVarMasks = getFreeVariableMasks(layoutType);
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
     uint32_t regMask = freeVarMasks[str_attr("reg")];

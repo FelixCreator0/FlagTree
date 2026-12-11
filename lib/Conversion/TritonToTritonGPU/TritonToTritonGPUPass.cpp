@@ -42,7 +42,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #ifdef __FLAGTREE_COMMON_IR__
-#include "mlir-ext/Dialect/WarpIR/IR/WarpIRLayout.h"
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
 #endif
 
 namespace mlir::triton {
