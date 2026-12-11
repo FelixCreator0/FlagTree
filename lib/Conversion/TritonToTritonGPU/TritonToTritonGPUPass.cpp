@@ -41,6 +41,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#endif
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTTRITONTOTRITONGPU
@@ -293,6 +296,35 @@ static LogicalResult applyTleEncodingHints(ModuleOp mod) {
       return failure();
   return success();
 }
+#endif
+
+#ifdef __FLAGTREE_COMMON_IR__
+static bool hasWarpEncoding(Type type) {
+  auto tensor = dyn_cast<RankedTensorType>(type);
+  return tensor && isa_and_nonnull<warp::DistributionAttr>(tensor.getEncoding());
+}
+
+class WarpLayoutBridge : public OpConversionPattern<UnrealizedConversionCastOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getInputs().size() != 1 || op.getNumResults() != 1)
+      return failure();
+    Type resultType = getTypeConverter()->convertType(op.getResult(0));
+    Value input = adaptor.getInputs().front();
+    if (!resultType)
+      return failure();
+    if (input.getType() == resultType)
+      rewriter.replaceOp(op, input);
+    else
+      rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(op, resultType,
+                                                               input);
+    return success();
+  }
+};
 #endif
 
 template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
@@ -1275,6 +1307,23 @@ public:
                                          numCTAs, enableSourceRemat);
     TritonGPUConversionTarget target(*context, typeConverter);
 #ifdef __FLAGTREE_COMMON_IR__
+    typeConverter.addConversion(
+        [](RankedTensorType type) -> std::optional<Type> {
+          auto layout =
+              dyn_cast_or_null<warp::DistributionAttr>(type.getEncoding());
+          if (!layout)
+            return std::nullopt;
+          return type.cloneWithEncoding(warp::asBlockedEncoding(layout));
+        });
+    // TTGIR passes need GPU layout interfaces on the tensors. Keep the warp
+    // memory operations themselves until NVIDIA's LLVM dialect conversion.
+    target.addDynamicallyLegalOp<warp::LoadOp, warp::StoreOp>(
+        [&](Operation *op) { return typeConverter.isLegal(op); });
+    target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
+        [](UnrealizedConversionCastOp op) {
+          return !llvm::any_of(op->getOperandTypes(), hasWarpEncoding) &&
+                 !llvm::any_of(op->getResultTypes(), hasWarpEncoding);
+        });
     target.addDynamicallyLegalOp<triton::gpu::AsyncCopyGlobalToLocalOp>(
         [&](Operation *op) { return typeConverter.isLegal(op); });
 #endif
@@ -1284,6 +1333,11 @@ public:
     populateArithPatternsAndLegality(typeConverter, patterns, target);
     populateMathPatternsAndLegality(typeConverter, patterns, target);
     populateTritonPatterns(typeConverter, patterns, numCTAs);
+#ifdef __FLAGTREE_COMMON_IR__
+    patterns.add<GenericOpPattern<warp::LoadOp>,
+                 GenericOpPattern<warp::StoreOp>, WarpLayoutBridge>(
+        typeConverter, context);
+#endif
     // TODO: can we use
     //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
     populateSCFPatterns(typeConverter, patterns);
