@@ -13,6 +13,9 @@
 
 #include "PatternTritonGPUOpToLLVM.h"
 #include "Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
+#endif
 #ifdef __TLE__
 #include "tle/dialect/include/Conversion/TleToLLVM/RemotePointerUtils.h"
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
@@ -30,6 +33,7 @@
 
 #include <cassert>
 #include <optional>
+#include <type_traits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -257,23 +261,25 @@ protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
 };
 
-struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
-                          public LoadStoreConversionBase {
-  LoadOpConversion(LLVMTypeConverter &converter,
-                   const NVIDIA::TargetInfo &targetInfo, int computeCapability,
-                   ModuleAxisInfoAnalysis &axisAnalysisPass,
-                   PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::LoadOp>(converter, benefit),
-        computeCapability(computeCapability),
-        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+struct LoadOpLowering : public LoadStoreConversionBase {
+  LoadOpLowering(LLVMTypeConverter &converter,
+                 const NVIDIA::TargetInfo &targetInfo, int computeCapability,
+                 ModuleAxisInfoAnalysis &axisAnalysisPass)
+      : LoadStoreConversionBase(targetInfo, axisAnalysisPass),
+        typeConverter(&converter), computeCapability(computeCapability) {}
 
-  LogicalResult
-  matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto ctx = getContext();
+  template <typename Op>
+  LogicalResult lower(Op op, typename Op::Adaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const {
+    auto *ctx = rewriter.getContext();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto typeConverter = getTypeConverter();
+    auto indexConstant = [&](int64_t value) {
+      Type type = typeConverter->getIndexType();
+      return LLVM::ConstantOp::create(rewriter, loc, type,
+                                      rewriter.getIntegerAttr(type, value))
+          .getResult();
+    };
 
     // original values
     Value ptr = op.getPtr();
@@ -415,11 +421,10 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
           Value v = b.undef(vecTy);
           for (size_t s = 0; s < size; ++s) {
             Value falseVal = otherElems[vecStart + ii * size + s];
-            Value sVal = createIndexAttrConstant(
-                rewriter, loc, typeConverter->getIndexType(), s);
+            Value sVal = indexConstant(s);
             v = b.insert_element(vecTy, v, falseVal, sVal);
           }
-          v = b.bitcast(v, IntegerType::get(getContext(), width));
+          v = b.bitcast(v, IntegerType::get(ctx, width));
 
           PTXInstr::Operand *opr{};
 
@@ -510,9 +515,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
 #endif
 
       // Create inline ASM signature
-      SmallVector<Type> retTys(nWords, IntegerType::get(getContext(), width));
+      SmallVector<Type> retTys(nWords, IntegerType::get(ctx, width));
       Type retTy = retTys.size() > 1
-                       ? LLVM::LLVMStructType::getLiteral(getContext(), retTys)
+                       ? LLVM::LLVMStructType::getLiteral(ctx, retTys)
                        : retTys[0];
 
       Value ret = ptxBuilder.launch(rewriter, loc, retTy);
@@ -522,7 +527,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       for (unsigned int ii = 0; ii < nWords; ++ii) {
         Value curr;
         if (isa<LLVM::LLVMStructType>(retTy)) {
-          curr = b.extract_val(IntegerType::get(getContext(), width), ret, ii);
+          curr = b.extract_val(IntegerType::get(ctx, width), ret, ii);
         } else {
           curr = ret;
         }
@@ -532,8 +537,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       }
       int tmp = width / valueElemNBits;
       for (size_t ii = 0; ii < vec; ++ii) {
-        Value vecIdx = createIndexAttrConstant(
-            rewriter, loc, typeConverter->getIndexType(), ii % tmp);
+        Value vecIdx = indexConstant(ii % tmp);
         Value loaded = b.extract_element(valueElemTy, rets[ii / tmp], vecIdx);
         loadedVals.push_back(loaded);
       }
@@ -546,22 +550,20 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     return success();
   }
 
+  LLVMTypeConverter *typeConverter;
   int computeCapability;
 };
 
-struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
-                           public LoadStoreConversionBase {
-  StoreOpConversion(LLVMTypeConverter &converter,
-                    const NVIDIA::TargetInfo &targetInfo, int computeCapability,
-                    ModuleAxisInfoAnalysis &axisAnalysisPass,
-                    PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::StoreOp>(converter, benefit),
-        computeCapability(computeCapability),
-        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+struct StoreOpLowering : public LoadStoreConversionBase {
+  StoreOpLowering(LLVMTypeConverter &converter,
+                  const NVIDIA::TargetInfo &targetInfo, int computeCapability,
+                  ModuleAxisInfoAnalysis &axisAnalysisPass)
+      : LoadStoreConversionBase(targetInfo, axisAnalysisPass),
+        typeConverter(&converter), computeCapability(computeCapability) {}
 
-  LogicalResult
-  matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
+  template <typename Op>
+  LogicalResult lower(Op op, typename Op::Adaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const {
     Value ptr = op.getPtr();
     Value value = op.getValue();
 
@@ -578,8 +580,11 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
         typeConverter->convertType(getElementTypeOrSelf(valueTy));
 
 #ifdef __FLAGTREE_COMMON_IR__
-    // WarpIR lowering carries volatile through TTIR as a discardable attribute.
-    auto volatileAttr = op->getAttrOfType<BoolAttr>("tt.is_volatile");
+    BoolAttr volatileAttr;
+    if constexpr (std::is_same_v<Op, warp::StoreOp>)
+      volatileAttr = op.getIsVolatileAttr();
+    else
+      volatileAttr = op->template getAttrOfType<BoolAttr>("tt.is_volatile");
     bool isVolatile = volatileAttr && volatileAttr.getValue();
     if (isVolatile &&
         (op.getCache() != triton::CacheModifier::NONE ||
@@ -775,7 +780,25 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     return success();
   }
 
+  LLVMTypeConverter *typeConverter;
   int computeCapability;
+};
+
+template <typename Op, typename Lowering>
+struct MemoryOpConversion : public ConvertOpToLLVMPattern<Op> {
+  using Adaptor = typename Op::Adaptor;
+
+  MemoryOpConversion(LLVMTypeConverter &converter, PatternBenefit benefit,
+                     Lowering lower)
+      : ConvertOpToLLVMPattern<Op>(converter, benefit), lowering(lower) {}
+
+  LogicalResult
+  matchAndRewrite(Op op, Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    return lowering.lower(op, adaptor, rewriter);
+  }
+
+  Lowering lowering;
 };
 
 void createBarrier(ConversionPatternRewriter &rewriter, Location loc,
@@ -2183,8 +2206,26 @@ void mlir::triton::NVIDIA::populateLoadStoreOpToLLVMPatterns(
       typeConverter, targetInfo, computeCapability, axisInfoAnalysis, benefit);
   patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, benefit);
-  patterns.add<LoadOpConversion, StoreOpConversion>(
-      typeConverter, targetInfo, computeCapability, axisInfoAnalysis, benefit);
+  LoadOpLowering load(typeConverter, targetInfo, computeCapability,
+                      axisInfoAnalysis);
+  StoreOpLowering store(typeConverter, targetInfo, computeCapability,
+                        axisInfoAnalysis);
+  patterns.add<MemoryOpConversion<triton::LoadOp, LoadOpLowering>>(
+      typeConverter, benefit, load);
+  patterns.add<MemoryOpConversion<triton::StoreOp, StoreOpLowering>>(
+      typeConverter, benefit, store);
+#ifdef __FLAGTREE_COMMON_IR__
+  warp::populateWarpIRToLLVMMemoryPatterns(
+      typeConverter, patterns, benefit,
+      [load](warp::LoadOp op, warp::LoadOp::Adaptor adaptor,
+             ConversionPatternRewriter &rewriter) {
+        return load.lower(op, adaptor, rewriter);
+      },
+      [store](warp::StoreOp op, warp::StoreOp::Adaptor adaptor,
+              ConversionPatternRewriter &rewriter) {
+        return store.lower(op, adaptor, rewriter);
+      });
+#endif
   patterns.add<AsyncCommitGroupOpConversion, AsyncWaitOpConversion,
                AsyncCopyMbarrierArriveOpConversion>(typeConverter, benefit);
   patterns.add<AsyncTMACopyGlobalToLocalOpConversion,
